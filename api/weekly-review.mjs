@@ -115,13 +115,19 @@ export default {
     active = true;
     calls.push(now);
     try {
-      const response = await globalThis.fetch('https://api.openai.com/v1/responses',{
+      const request = model => globalThis.fetch('https://api.openai.com/v1/responses',{
         method:'POST', redirect:'error', signal:AbortSignal.timeout(45000),
         headers:{'Content-Type':'application/json',Authorization:'Bearer '+key},
-        body:JSON.stringify({model:'gpt-5-mini',reasoning:{effort:'low'},store:false,instructions,
+        body:JSON.stringify({model,reasoning:{effort:'low'},store:false,instructions,
           input:JSON.stringify(body),max_output_tokens:2600,
           text:{format:{type:'json_schema',name:'weekly_review',strict:true,schema}}})
       });
+      // Only fall back on an explicit model-access rejection, never retry a paid generation.
+      let response = await request(process.env.ATHLETEOS_AI_MODEL || 'gpt-5.4-mini');
+      if (!process.env.ATHLETEOS_AI_MODEL && response.status===404 &&
+          (await response.clone().json().catch(()=>null))?.error?.code==='model_not_found') {
+        response = await request('gpt-5.4-nano');
+      }
       if (response.status === 429) {
         const info = await response.json().catch(()=>null);
         return reply(503,{error:info?.error?.code === 'insufficient_quota' ? 'provider_quota' : 'provider_busy'});
