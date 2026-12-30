@@ -40,11 +40,11 @@ const instructions = [
   'logSessions and logMinutes refer to local workout logs. strengthSets counts sets with reps.',
   'runs and rides are cached activities with durations. Missing or zero records do not prove inactivity.',
   'Do not sum overlapping sources, extrapolate a partial week, or infer intensity, fitness, illness or goals.',
-  'Give one specific observation and two practical, conservative programming suggestions for next week.',
+  'Give one specific observation and exactly two practical, conservative programming suggestions for next week.',
   'Avoid medical advice, invented details, prescriptive loads, URLs and markdown. Use plain English, under 120 words.'
 ].join(' ');
 const schema = {type:'object', additionalProperties:false, required:['review','recommendations'],
-  properties:{review:{type:'string'},recommendations:{type:'array',items:{type:'string'}}}};
+  properties:{review:{type:'string'},recommendations:{type:'array',minItems:2,maxItems:2,items:{type:'string'}}}};
 
 function reply(status, body, headers={}) {
   return Response.json(body, {status, headers:{'Cache-Control':'private, no-store',
