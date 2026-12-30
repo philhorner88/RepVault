@@ -76,7 +76,7 @@ const schema={type:'object',additionalProperties:false,required:['assessment','w
       required:['index','sets','kg','reps','reason'],properties:{index:{type:'integer'},sets:{type:'integer'},
       kg:{type:['number','null']},reps:{type:'integer'},reason:str}}}}};
 function checkResult(r,s){
-  if(!exact(r,schema.required)||!schema.required.slice(0,5).every(k=>text(r[k],1800))||!Array.isArray(r.changes))throw Error();
+  if(!exact(r,schema.required)||!schema.required.slice(0,5).every(k=>typeof r[k]==='string' && r[k].trim() && r[k].length<=1800)||!Array.isArray(r.changes))throw Error();
   const seen=new Set();
   r.changes=r.changes.filter(c=>{
     if(!exact(c,['index','sets','kg','reps','reason'])||!int(c.index,s.plan.length-1)||
@@ -126,7 +126,12 @@ export default {
         const info = await response.json().catch(()=>null);
         return reply(503,{error:info?.error?.code === 'insufficient_quota' ? 'provider_quota' : 'provider_busy'});
       }
-      if (!response.ok) return reply(502,{error:response.status===401?'provider_auth':'provider_unavailable'});
+      if (!response.ok) {
+        const failure = (await response.json().catch(()=>null))?.error;
+        const known = ['model_not_found','invalid_json_schema','unsupported_parameter','unsupported_value','permission_denied','invalid_api_key','invalid_request_error'];
+        const reason = known.includes(failure?.code) ? failure.code : 'http_'+response.status;
+        return reply(502,{error:'provider_'+reason});
+      }
       const data = await response.json();
       if (data.status !== 'completed') throw Error();
       const message = data.output.find(item => item.type === 'message');
