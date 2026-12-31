@@ -75,8 +75,37 @@ const schema={type:'object',additionalProperties:false,required:['assessment','w
     changes:{type:'array',maxItems:4,items:{type:'object',additionalProperties:false,
       required:['index','sets','kg','reps','reason'],properties:{index:{type:'integer'},sets:{type:'integer'},
       kg:{type:['number','null']},reps:{type:'integer'},reason:str}}}}};
+// A Progress review is read-only. It accepts aggregate counters only, with no
+// arbitrary text, workout identifiers, dates, locations, or programming changes.
+const sports=['strength','run','ride','rehab'];
+const groups=['chest','back','shoulders','glutes','quads','hamstrings','calves','biceps','triceps','core','adductors','hip flexors','plyometric','other'];
+function progressSport(k,v,days) {
+  if(!v || !int(v.sessions,days*20) || !int(v.activeDays,Math.min(days,v.sessions),v.sessions?1:0))return false;
+  const base=['sessions','activeDays'];
+  if(k==='rehab')return exact(v,[...base,'drills']) && int(v.drills,v.sessions*100,v.sessions);
+  if(!optional(v.minutes,n=>int(n,v.sessions*1440)))return false;
+  if(k==='strength'){
+    if(!exact(v,[...base,'minutes','sets','pbs','byMuscle']) || !int(v.sets,v.sessions*500) ||
+       !int(v.pbs,v.sets) || !v.byMuscle || typeof v.byMuscle!=='object'||Array.isArray(v.byMuscle))return false;
+    const entries=Object.entries(v.byMuscle);
+    return entries.every(([name,n])=>groups.includes(name)&&int(n,v.sets,1)) &&
+           entries.reduce((n,[,sets])=>n+sets,0)===v.sets;
+  }
+  return exact(v,[...base,'minutes','km','coverage']) && typeof v.coverage==='boolean' &&
+    optional(v.km,n=>Number.isFinite(n)&&n>=0&&n<=v.sessions*2000);
+}
+function validProgress(s){
+  if(!exact(s,['version','sport','days','current','previous'])||s.version!==3||
+     !['all',...sports].includes(s.sport)||![7,14,28,90,180,365].includes(s.days))return false;
+  const keys=s.sport==='all'?sports.filter(k=>k!=='rehab'||Object.hasOwn(s.current||{},k)):[s.sport];
+  return [s.current,s.previous].every(period=>exact(period,keys)&&keys.every(k=>progressSport(k,period[k],s.days))) &&
+    keys.some(k=>s.current[k].sessions>0);
+}
+const progressInstructions=`Analyse this athlete's selected sport and rolling period of days against the preceding equal period. Use only supplied recorded totals. Each sport has sessions, activeDays and sport-specific metrics. Active days overlap across sports. Null means unknown. False coverage means an incomplete activity feed. Never infer inactivity from missing data or compare totals or trends across incomplete periods. Strength pbs are counts of lifts improving a prior best, not a measure of muscle growth. byMuscle is direct sets. No exercise, medical, intensity, recovery or injury data is supplied. Avoid diagnoses, invented causes or goals, and avoid numerical prescriptions. Use plain English and metric units, no markdown. Give a concise assessment leading with the most useful observation, wins grounded in evidence, one useful thing to watch in improvements, a concrete comparison in progression, and one practical next focus in balance. Keep the five sections distinct and below 150 words altogether. Always return an empty changes array. This review cannot change a program.`;
+
 function checkResult(r,s){
   if(!exact(r,schema.required)||!schema.required.slice(0,5).every(k=>typeof r[k]==='string' && r[k].trim() && r[k].length<=1800)||!Array.isArray(r.changes))throw Error();
+  if(s.version===3)return {...r,changes:[]};
   const seen=new Set();
   r.changes=r.changes.filter(c=>{
     if(!exact(c,['index','sets','kg','reps','reason'])||!int(c.index,s.plan.length-1)||
@@ -107,7 +136,8 @@ export default {
       if (raw.byteLength > 65536) return reply(413,{error:'too_large'});
       body = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
     } catch { return reply(400,{error:'invalid_json'}); }
-    if (!validSummary(body)) return reply(400,{error:'invalid_summary'});
+    const progress=body?.version===3;
+    if (!(progress ? validProgress(body) : validSummary(body))) return reply(400,{error:'invalid_summary'});
     const key = process.env.OPENAI_API_KEY;
     if (!key) return reply(503,{error:'not_configured'});
     const now = Date.now(), delay = retryAfter(now);
@@ -118,7 +148,7 @@ export default {
       const request = model => globalThis.fetch('https://api.openai.com/v1/responses',{
         method:'POST', redirect:'error', signal:AbortSignal.timeout(45000),
         headers:{'Content-Type':'application/json',Authorization:'Bearer '+key},
-        body:JSON.stringify({model,reasoning:{effort:'low'},store:false,instructions,
+        body:JSON.stringify({model,reasoning:{effort:'low'},store:false,instructions:progress ? progressInstructions : instructions,
           input:JSON.stringify(body),max_output_tokens:2600,
           text:{format:{type:'json_schema',name:'weekly_review',strict:true,schema}}})
       });
