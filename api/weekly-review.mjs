@@ -3,10 +3,36 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 // SHA-256 of a random 256-bit personal pairing code. Override to rotate,
 // or set ATHLETEOS_REVIEW_SHA256 to "disabled" to revoke access.
 const verifier = process.env.ATHLETEOS_REVIEW_SHA256 ?? 'bb1445c266a56876389d796356190fe81347175d864d79f152aadbc9ac1e0f64';
-function authenticated(request) {
+// Existing personal pairing remains independent of the opt-in tester service.
+function identify(request) {
   const match = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(request.headers.get('authorization') || '');
-  return Boolean(match && /^[0-9a-f]{64}$/.test(verifier) &&
-    timingSafeEqual(createHash('sha256').update(match[1]).digest(), Buffer.from(verifier, 'hex')));
+  if (!match) return null;
+  const digest = createHash('sha256').update(match[1]).digest();
+  if (/^[0-9a-f]{64}$/.test(verifier) && timingSafeEqual(digest,Buffer.from(verifier,'hex'))) return {owner:true};
+  return match[1].startsWith('ATB_') ? {fingerprint:digest.toString('hex')} : null;
+}
+
+function unpaired() {
+  return reply(401,{error:'pairing_required'},{'WWW-Authenticate':'Bearer'});
+}
+
+// A publishable key may invoke this narrow RPC but cannot read or write tables.
+// The invitation and training summary never go to the quota service.
+async function checkInvite(fingerprint, reserve) {
+  try {
+    const result = await globalThis.fetch('https://kbsrehojdhnctcpxvdkn.supabase.co/rest/v1/rpc/athleteos_coach_allowance',{
+      method:'POST',redirect:'error',signal:AbortSignal.timeout(5000),cache:'no-store',
+      headers:{apikey:'sb_publishable_8tfJt0nhx_4dlQ9YTWL9Eg_DpbK1MQH','Content-Type':'application/json'},
+      body:JSON.stringify({fingerprint,reserve})
+    });
+    if (result.ok) {
+      const status = await result.json();
+      if (status==='allowed') return null;
+      if (status==='denied') return unpaired();
+      if (status==='day'||status==='month') return reply(429,{error:status+'_limit'});
+    }
+  } catch { /* No fallback to owner access. */ }
+  return reply(503,{error:'allowance_unavailable'});
 }
 
 function exact(obj, fields) {
@@ -471,7 +497,12 @@ export default {
   async fetch(req) {
     if (req.method !== 'POST') return reply(405,{error:'post_only'},{Allow:'POST'});
     if (process.env.ATHLETEOS_AI_DISABLED === '1') return reply(503,{error:'disabled'});
-    if (!authenticated(req)) return reply(401,{error:'pairing_required'},{'WWW-Authenticate':'Bearer'});
+    const identity = identify(req);
+    if (!identity) return unpaired();
+    if (!identity.owner) {
+      const error = await checkInvite(identity.fingerprint, false);
+      if (error) return error;
+    }
     if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers.get('content-type') || ''))
       return reply(415,{error:'json_required'});
     const length = Number(req.headers.get('content-length'));
@@ -487,10 +518,16 @@ export default {
     if (!(insights?validProgramme(body):strength?validStrength(body):progress ? validProgress(body) : validSummary(body))) return reply(400,{error:'invalid_summary'});
     const key = process.env.OPENAI_API_KEY;
     if (!key) return reply(503,{error:'not_configured'});
-    const now = Date.now(), delay = retryAfter(now);
-    if (delay) return reply(429,{error:'rate_limit'},{'Retry-After':String(delay)});
-    active = true;
-    calls.push(now);
+    if (identity.owner) {
+      const now = Date.now(), delay = retryAfter(now);
+      if (delay) return reply(429,{error:'rate_limit'},{'Retry-After':String(delay)});
+      active = true;
+      calls.push(now);
+    } else {
+      // Each validated request reserves a slot before paid work, even across cold starts.
+      const error = await checkInvite(identity.fingerprint, true);
+      if (error) return error;
+    }
     try {
       const plan=progress||strength?null:programme(body);
       const weekly=insights?insightPlan(body):strength?strengthPlan(body):null;
@@ -525,6 +562,6 @@ export default {
       if(new TextEncoder().encode(JSON.stringify(review)).length>=16384)throw Error();
       return reply(200,review);
     } catch { return reply(502,{error:'review_unavailable'}); }
-    finally { active = false; }
+    finally { if (identity.owner) active = false; }
   }
 };
